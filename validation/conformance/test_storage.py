@@ -154,7 +154,8 @@ def storage_worker(request: pytest.FixtureRequest, tmp_path: Path, bucket: stora
     }
     with launch_worker(request, tmp_path, arguments, environment) as running:
         advertised = capabilities(running)
-        assert advertised.get("vgi-upload-url-support") == "true"
+        # Protocol 3.4 advertises upload URL support version 2 (body-bound PUTs).
+        assert advertised.get("vgi-upload-url-support") == "2"
         assert int(advertised["vgi-max-request-bytes"]) == MIB
         yield running
 

@@ -99,7 +99,11 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: 0.11.7
-      - run: cargo build --locked -p adbc-driver-grainlift -p grainlift-synthetic-worker
+      # Separate builds, as the driver ships: in one build, feature unification
+      # gives the driver the server's reqwest native-roots (vgi-rpc-s3), and
+      # every connection would then reload the system CA directory.
+      - run: cargo build --locked -p adbc-driver-grainlift
+      - run: cargo build --locked -p grainlift-synthetic-worker
       - name: Verify HTTP and mTLS through the native ADBC driver
         run: |
           bash validation/diagnostics/make_test_tls.sh "$RUNNER_TEMP/grainlift-synthetic-tls"

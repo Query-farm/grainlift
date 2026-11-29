@@ -11,6 +11,7 @@ whose presigner is wrong fails here as it would against real storage.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import threading
@@ -32,14 +33,16 @@ def _hmac(key: bytes, data: str) -> bytes:
     return hmac.new(key, data.encode(), hashlib.sha256).digest()
 
 
-def signature(method: str, host: str, path: str, query: list[tuple[str, str]], secret: str) -> str:
-    """Compute the SigV4 query signature over ``host`` only, with an unsigned payload.
+def signature(
+    method: str, path: str, query: list[tuple[str, str]], headers: dict[str, str], secret: str
+) -> str:
+    """Compute the SigV4 query signature over the signed headers, with an unsigned payload.
 
     Args:
         method: HTTP method.
-        host: The Host header value.
         path: Decoded object path.
         query: Decoded query parameters other than the signature.
+        headers: The signed headers (lowercase names, including ``host``) and their values.
         secret: Secret access key.
 
     Returns:
@@ -49,8 +52,10 @@ def signature(method: str, host: str, path: str, query: list[tuple[str, str]], s
     canonical_query = "&".join(
         f"{_encode(name, slash=True)}={_encode(value, slash=True)}" for name, value in sorted(query)
     )
+    signed = sorted(headers)
+    canonical_headers = "".join(f"{name}:{headers[name].strip()}\n" for name in signed)
     canonical = "\n".join(
-        [method, _encode(path, slash=False), canonical_query, f"host:{host}", "", "host", "UNSIGNED-PAYLOAD"]
+        [method, _encode(path, slash=False), canonical_query, canonical_headers, ";".join(signed), "UNSIGNED-PAYLOAD"]
     )
     timestamp = params["X-Amz-Date"]
     scope = params["X-Amz-Credential"].split("/", 1)[1]
@@ -102,11 +107,16 @@ class Bucket:
                 query = parse_qsl(url.query, keep_blank_values=True)
                 params = dict(query)
                 try:
+                    # Like S3: every signed header must be present, and host
+                    # must be signed. Protocol 3.4 PUTs also sign
+                    # x-amz-checksum-sha256, which do_PUT then checks.
+                    signed = params["X-Amz-SignedHeaders"].split(";")
+                    headers = {name: self.headers[name] for name in signed}
                     expected = signature(
                         self.command,
-                        self.headers.get("Host", ""),
                         path,
                         [(name, value) for name, value in query if name != "X-Amz-Signature"],
+                        headers,
                         SECRET_ACCESS_KEY,
                     )
                     signed_at = datetime.strptime(params["X-Amz-Date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
@@ -115,11 +125,12 @@ class Bucket:
                         params["X-Amz-Algorithm"] == "AWS4-HMAC-SHA256"
                         and params["X-Amz-Credential"].startswith(f"{ACCESS_KEY_ID}/")
                         and params["X-Amz-Credential"].endswith(f"/{REGION}/s3/aws4_request")
-                        and params["X-Amz-SignedHeaders"] == "host"
+                        and "host" in signed
+                        and set(signed) <= {"host", "x-amz-checksum-sha256"}
                         and hmac.compare_digest(expected, params.get("X-Amz-Signature", ""))
                         and datetime.now(UTC) <= expires
                     )
-                except (KeyError, ValueError, IndexError):
+                except (KeyError, TypeError, ValueError, IndexError):
                     valid = False
                 if not valid:
                     with bucket._lock:
@@ -143,6 +154,12 @@ class Bucket:
                 key = self._key()
                 if key is None:
                     return self._reply(403)
+                checksum = self.headers.get("x-amz-checksum-sha256")
+                if checksum is not None and checksum != base64.b64encode(hashlib.sha256(body).digest()).decode():
+                    # S3 refuses a body that does not match its signed checksum.
+                    with bucket._lock:
+                        bucket.refused += 1
+                    return self._reply(400)
                 with bucket._lock:
                     bucket.objects[key] = body
                     bucket.puts += 1
