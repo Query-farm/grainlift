@@ -102,10 +102,21 @@ impl Presigner {
         let (date, timestamp) = amz_dates(seconds);
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
         let mut signed = vec![("host".to_string(), host.clone())];
-        signed.extend(headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string())));
+        signed.extend(
+            headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string())),
+        );
         signed.sort();
-        let signed_headers = signed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(";");
-        let canonical_headers: String = signed.iter().map(|(name, value)| format!("{name}:{value}\n")).collect();
+        let signed_headers = signed
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        let canonical_headers: String = signed
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\n"))
+            .collect();
         let mut query = [
             ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
             (
@@ -121,7 +132,9 @@ impl Presigner {
         .collect::<Vec<_>>();
         query.sort();
         let query = query.join("&");
-        let canonical = format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD");
+        let canonical = format!(
+            "{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
+        );
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
             hex(&Sha256::digest(canonical.as_bytes()))
@@ -328,12 +341,18 @@ mod tests {
     fn signed_headers_are_listed_and_change_the_signature() {
         let now = UNIX_EPOCH + Duration::from_secs(1_369_353_600);
         let ttl = Duration::from_secs(60);
-        let checksum = vec![("x-amz-checksum-sha256".to_string(), "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string())];
+        let checksum = vec![(
+            "x-amz-checksum-sha256".to_string(),
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string(),
+        )];
         let plain = example(true).presign("PUT", "k", now, ttl, &[]);
         let bound = example(true).presign("PUT", "k", now, ttl, &checksum);
         assert!(plain.contains("X-Amz-SignedHeaders=host&"));
         assert!(bound.contains("X-Amz-SignedHeaders=host%3Bx-amz-checksum-sha256&"));
-        assert_ne!(plain.rsplit_once('=').unwrap().1, bound.rsplit_once('=').unwrap().1);
+        assert_ne!(
+            plain.rsplit_once('=').unwrap().1,
+            bound.rsplit_once('=').unwrap().1
+        );
     }
 
     #[test]

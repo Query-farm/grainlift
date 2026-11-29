@@ -1303,7 +1303,10 @@ async fn http_unary_adbc_errors_preserve_capability_discovery() {
                     Ok(_) => panic!("expected unsupported statistics"),
                 };
             assert_eq!(error.status, Status::NotImplemented);
-            assert_eq!(error.sqlstate, b"HYC00".map(|byte| byte as std::ffi::c_char));
+            assert_eq!(
+                error.sqlstate,
+                b"HYC00".map(|byte| byte as std::ffi::c_char)
+            );
             assert_eq!(error.vendor_code, 72);
             // A successful unary call and a multi-batch result must still work.
             assert_eq!(
