@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use vgi_rpc::RpcError;
 use vgi_rpc::external::{ExternalLocationConfig, UploadUrl, UploadUrlProvider, UrlValidator};
-use vgi_rpc_s3::{HttpFetcher, PresignedS3Storage};
+use vgi_rpc_s3::{HttpFetcher, PresignRequest, PresignedS3Storage};
 
 use crate::config::ExternalStorageConfig;
 
@@ -82,8 +82,16 @@ impl Presigner {
         base
     }
 
-    /// A URL valid for `method` on `key` for `expires` from `now`.
-    pub fn presign(&self, method: &str, key: &str, now: SystemTime, expires: Duration) -> String {
+    /// A URL valid for `method` on `key` for `expires` from `now`. `headers`
+    /// (lowercase names) are signed too: the request must carry them verbatim.
+    pub fn presign(
+        &self,
+        method: &str,
+        key: &str,
+        now: SystemTime,
+        expires: Duration,
+        headers: &[(String, String)],
+    ) -> String {
         let base = self.base();
         let path = format!("{}{}", base.path(), uri_encode(key, false));
         let host = match base.port() {
@@ -93,6 +101,11 @@ impl Presigner {
         let seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let (date, timestamp) = amz_dates(seconds);
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
+        let mut signed = vec![("host".to_string(), host.clone())];
+        signed.extend(headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string())));
+        signed.sort();
+        let signed_headers = signed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(";");
+        let canonical_headers: String = signed.iter().map(|(name, value)| format!("{name}:{value}\n")).collect();
         let mut query = [
             ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
             (
@@ -101,14 +114,14 @@ impl Presigner {
             ),
             ("X-Amz-Date", timestamp.clone()),
             ("X-Amz-Expires", expires.as_secs().to_string()),
-            ("X-Amz-SignedHeaders", "host".to_string()),
+            ("X-Amz-SignedHeaders", signed_headers.clone()),
         ]
         .into_iter()
         .map(|(name, value)| format!("{}={}", uri_encode(name, true), uri_encode(&value, true)))
         .collect::<Vec<_>>();
         query.sort();
         let query = query.join("&");
-        let canonical = format!("{method}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+        let canonical = format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD");
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
             hex(&Sha256::digest(canonical.as_bytes()))
@@ -145,18 +158,25 @@ impl Presigner {
     }
 }
 
-/// The presigned PUT/GET pair for each object, valid for `ttl`.
+/// The presigned PUT/GET pair for each object, valid for `ttl`. vgi-rpc
+/// protocol 3.4 binds each PUT to one body: it is signed with the body's
+/// `x-amz-checksum-sha256`, so S3/R2 refuse any other bytes, and the client
+/// must send that header as given in `headers`.
 fn url_pair(presigner: Presigner, ttl: Duration) -> vgi_rpc_s3::PresignUrlPairFactory {
-    Arc::new(move |_bucket: &str, key: &str| {
+    Arc::new(move |req: &PresignRequest<'_>| {
         let now = SystemTime::now();
         let expires = now + ttl;
+        let headers = req.s3_checksum_headers();
         Ok(UploadUrl {
-            upload_url: presigner.presign("PUT", key, now, ttl),
-            download_url: presigner.presign("GET", key, now, ttl),
+            upload_url: presigner.presign("PUT", req.key, now, ttl, &headers),
+            download_url: presigner.presign("GET", req.key, now, ttl, &[]),
             expires_at_micros: expires
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_micros() as i64,
+            headers,
+            object_id: req.key.to_string(),
+            ..Default::default()
         })
     })
 }
@@ -282,7 +302,7 @@ mod tests {
     #[test]
     fn matches_the_aws_documentation_example() {
         let now = UNIX_EPOCH + Duration::from_secs(1_369_353_600); // 2013-05-24T00:00:00Z
-        let url = example(true).presign("GET", "test.txt", now, Duration::from_secs(86_400));
+        let url = example(true).presign("GET", "test.txt", now, Duration::from_secs(86_400), &[]);
         assert_eq!(
             url,
             "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256\
@@ -299,8 +319,21 @@ mod tests {
             "grainlift/a b.arrow",
             SystemTime::now(),
             Duration::from_secs(60),
+            &[],
         );
         assert!(url.starts_with("https://s3.amazonaws.com/examplebucket/grainlift/a%20b.arrow?"));
+    }
+
+    #[test]
+    fn signed_headers_are_listed_and_change_the_signature() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_369_353_600);
+        let ttl = Duration::from_secs(60);
+        let checksum = vec![("x-amz-checksum-sha256".to_string(), "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string())];
+        let plain = example(true).presign("PUT", "k", now, ttl, &[]);
+        let bound = example(true).presign("PUT", "k", now, ttl, &checksum);
+        assert!(plain.contains("X-Amz-SignedHeaders=host&"));
+        assert!(bound.contains("X-Amz-SignedHeaders=host%3Bx-amz-checksum-sha256&"));
+        assert_ne!(plain.rsplit_once('=').unwrap().1, bound.rsplit_once('=').unwrap().1);
     }
 
     #[test]
